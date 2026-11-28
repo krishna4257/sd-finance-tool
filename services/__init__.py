@@ -13,6 +13,7 @@ from services.mobile_service import (
     ensure_user_devices_table,
     ensure_location_tables,
     broadcast_submission_event,
+    resolve_app_version_name,
 )
 from services.customer_service import (
     parse_date_input,
@@ -42,6 +43,7 @@ __all__ = [
     "ensure_user_devices_table",
     "ensure_location_tables",
     "broadcast_submission_event",
+    "resolve_app_version_name",
     "parse_date_input",
     "format_date_display",
     "format_date_iso",

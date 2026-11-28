@@ -1,9 +1,63 @@
+import os
+import json
 import logging
 from decimal import Decimal
 from datetime import datetime
 from db import get_pg_connection
 
 logger = logging.getLogger(__name__)
+
+VERSION_CODE_TO_NAME = {
+    27: "1.2.4",
+    26: "1.2.3",
+    25: "1.2.2",
+    24: "1.2.1",
+    23: "1.2.0",
+    22: "1.1.9",
+    21: "1.1.8",
+    20: "1.1.7",
+    19: "1.1.6",
+    18: "1.1.5",
+    17: "1.1.4",
+    16: "1.1.3",
+    15: "1.1.2",
+    14: "1.1.1",
+    13: "1.1.0",
+    12: "1.0.9",
+}
+
+
+def resolve_app_version_name(version_code: int, passed_version_name: str = None) -> str:
+    """
+    Resolves human-readable version string from versionCode and optional passed versionName.
+    E.g., 27 -> "1.2.4", 26 -> "1.2.3".
+    """
+    if passed_version_name and str(passed_version_name).strip() and str(passed_version_name).strip().lower() != "null":
+        v = str(passed_version_name).strip()
+        return v if v.startswith("v") or (len(v) > 0 and v[0].isdigit()) else v
+
+    if not version_code or int(version_code) <= 0:
+        return None
+
+    code = int(version_code)
+    if code in VERSION_CODE_TO_NAME:
+        return VERSION_CODE_TO_NAME[code]
+
+    try:
+        root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        vjson_path = os.path.join(root_dir, "apk_releases", "version.json")
+        if os.path.isfile(vjson_path):
+            with open(vjson_path, "r", encoding="utf-8") as f:
+                vdata = json.load(f)
+                if int(vdata.get("latest_version_code", 0)) == code:
+                    return str(vdata.get("latest_version"))
+    except Exception:
+        pass
+
+    if code >= 23:
+        return f"1.2.{code - 23}"
+    return f"build #{code}"
+
 
 
 def _resolve_func(name, default_func):
@@ -234,7 +288,10 @@ def ensure_user_devices_table(cur):
             ADD COLUMN IF NOT EXISTS latest_accuracy REAL,
             ADD COLUMN IF NOT EXISTS latest_battery_pct SMALLINT,
             ADD COLUMN IF NOT EXISTS is_charging BOOLEAN DEFAULT FALSE,
-            ADD COLUMN IF NOT EXISTS gps_status VARCHAR(20) DEFAULT 'active';
+            ADD COLUMN IF NOT EXISTS gps_status VARCHAR(20) DEFAULT 'active',
+            ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE,
+            ADD COLUMN IF NOT EXISTS app_version_code INTEGER,
+            ADD COLUMN IF NOT EXISTS app_version_name VARCHAR(30);
     """)
     cur.execute("""
         CREATE UNIQUE INDEX IF NOT EXISTS idx_user_devices_user_device 
@@ -258,6 +315,8 @@ def ensure_user_devices_table(cur):
                 WHERE rn > 1
             );
         """)
+        if hasattr(cur, "connection") and cur.connection:
+            cur.connection.commit()
     except Exception:
         pass
 

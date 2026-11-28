@@ -95,6 +95,7 @@ from services.mobile_service import (
     broadcast_submission_event,
     add_sse_subscriber,
     remove_sse_subscriber,
+    resolve_app_version_name,
 )
 
 
@@ -9158,7 +9159,8 @@ def employee_detail_page(eid):
             cur.execute("""
                 SELECT DISTINCT ON (COALESCE(device_model, 'unknown'))
                     id, device_id, device_model, last_active, is_active,
-                    latest_latitude, latest_longitude, latest_speed, latest_battery_pct, is_charging, gps_status
+                    latest_latitude, latest_longitude, latest_speed, latest_battery_pct, is_charging, gps_status,
+                    app_version_name, app_version_code
                 FROM user_devices
                 WHERE user_id = %s AND is_active = TRUE AND device_id != 'PENDING'
                 ORDER BY COALESCE(device_model, 'unknown'), last_active DESC NULLS LAST, id DESC
@@ -9177,7 +9179,9 @@ def employee_detail_page(eid):
                     "latest_speed": r[7] or 0.0,
                     "latest_battery_pct": r[8],
                     "is_charging": r[9] or False,
-                    "gps_status": r[10] or "active"
+                    "gps_status": r[10] or "active",
+                    "app_version_name": r[11],
+                    "app_version_code": r[12]
                 })
 
             # If user has no active physical devices, check for PENDING binding slot
@@ -9200,13 +9204,16 @@ def employee_detail_page(eid):
                         "latest_speed": 0.0,
                         "latest_battery_pct": None,
                         "is_charging": False,
-                        "gps_status": "pending"
+                        "gps_status": "pending",
+                        "app_version_name": None,
+                        "app_version_code": None
                     })
 
             # Fetch inactive/retired devices for history (deduplicated by model)
             cur.execute("""
                 SELECT DISTINCT ON (COALESCE(device_model, 'unknown'))
-                    id, device_id, device_model, last_active
+                    id, device_id, device_model, last_active,
+                    app_version_name, app_version_code
                 FROM user_devices
                 WHERE user_id = %s AND is_active = FALSE AND device_id != 'PENDING'
                 ORDER BY COALESCE(device_model, 'unknown'), last_active DESC NULLS LAST, id DESC
@@ -9217,7 +9224,9 @@ def employee_detail_page(eid):
                     "id": r[0],
                     "device_id": r[1],
                     "device_model": r[2] or "Mobile Device",
-                    "last_active": formatted_last_active
+                    "last_active": formatted_last_active,
+                    "app_version_name": r[4],
+                    "app_version_code": r[5]
                 })
 
         # 4. Fetch assigned villages
@@ -9246,6 +9255,10 @@ def employee_detail_page(eid):
         user_level = session.get("level")
         is_admin = (user_level in ["admin", "superadmin"])
 
+        version_data = _read_version_json() or {}
+        latest_version_code = int(version_data.get("latest_version_code", 27))
+        latest_version = str(version_data.get("latest_version", "1.2.4"))
+
         return render_template(
             "employee_detail.html",
             emp=emp,
@@ -9255,7 +9268,9 @@ def employee_detail_page(eid):
             assigned_villages=assigned_villages,
             all_villages=all_villages,
             user_level=user_level,
-            is_admin=is_admin
+            is_admin=is_admin,
+            latest_version_code=latest_version_code,
+            latest_version=latest_version
         )
     finally:
         cur.close()
@@ -10647,8 +10662,16 @@ def mobile_app_version():
     # Verify the employee, user, and device are still active
     device_id = request.args.get("device_id")
     try:
+        current_code = int(request.args.get("current_version_code", 0))
+    except (ValueError, TypeError):
+        current_code = 0
+    passed_version_name = request.args.get("current_version_name") or request.args.get("app_version")
+    v_name = resolve_app_version_name(current_code, passed_version_name)
+
+    try:
         conn = get_pg_connection()
         cur = conn.cursor()
+        ensure_user_devices_table(cur)
 
         # Check employee activity
         cur.execute("SELECT is_active FROM employee WHERE eid = %s", (token_data.get("eid"),))
@@ -10662,12 +10685,15 @@ def mobile_app_version():
 
         # Check device activity and enforce hardware matching (Admins are exempt)
         device_active = True
-        if token_data.get("level") and token_data.get("level").strip().lower() in ("j", "m", "s"):
+        user_id = token_data.get("user_id")
+        user_level = (token_data.get("level") or "").strip().lower()
+
+        if user_level in ("j", "m", "s"):
             if device_id:
                 # 1. Check if this exact device is already registered for this user
                 cur.execute(
                     "SELECT is_active FROM user_devices WHERE user_id = %s AND device_id = %s",
-                    (token_data.get("user_id"), device_id)
+                    (user_id, device_id)
                 )
                 dev_match = cur.fetchone()
                 if dev_match:
@@ -10675,27 +10701,69 @@ def mobile_app_version():
                         device_active = False  # Deactivated device
                     else:
                         cur.execute(
-                            "UPDATE user_devices SET last_active = NOW() WHERE user_id = %s AND device_id = %s",
-                            (token_data.get("user_id"), device_id)
+                            """
+                            UPDATE user_devices
+                            SET last_active = NOW(),
+                                app_version_code = COALESCE(%s, app_version_code),
+                                app_version_name = COALESCE(%s, app_version_name)
+                            WHERE user_id = %s AND device_id = %s
+                            """,
+                            (current_code if current_code > 0 else None, v_name, user_id, device_id)
                         )
                         conn.commit()
                 else:
                     # 2. Check if user has an open PENDING binding slot
                     cur.execute(
                         "SELECT id FROM user_devices WHERE user_id = %s AND device_id = 'PENDING' AND is_active = TRUE",
-                        (token_data.get("user_id"),)
+                        (user_id,)
                     )
                     pending_row = cur.fetchone()
                     if pending_row:
                         cur.execute(
-                            "UPDATE user_devices SET device_id = %s, last_active = NOW() WHERE id = %s",
-                            (device_id, pending_row[0])
+                            """
+                            UPDATE user_devices
+                            SET device_id = %s,
+                                last_active = NOW(),
+                                app_version_code = COALESCE(%s, app_version_code),
+                                app_version_name = COALESCE(%s, app_version_name)
+                            WHERE id = %s
+                            """,
+                            (device_id, current_code if current_code > 0 else None, v_name, pending_row[0])
                         )
                         conn.commit()
                     else:
                         device_active = False  # Unregistered device and no pending slot
             else:
                 device_active = False  # device_id is required
+        else:
+            # Admins or managers: update telemetry & app version if device_id or active device present
+            if user_id and current_code > 0:
+                updated = False
+                if device_id and device_id != 'PENDING':
+                    cur.execute("""
+                        UPDATE user_devices
+                        SET last_active = NOW(),
+                            app_version_code = %s,
+                            app_version_name = COALESCE(%s, app_version_name)
+                        WHERE user_id = %s AND device_id = %s
+                    """, (current_code, v_name, user_id, device_id))
+                    if isinstance(cur.rowcount, int) and cur.rowcount > 0:
+                        updated = True
+                        conn.commit()
+                if not updated:
+                    cur.execute("""
+                        UPDATE user_devices
+                        SET last_active = NOW(),
+                            app_version_code = %s,
+                            app_version_name = COALESCE(%s, app_version_name)
+                        WHERE id = (
+                            SELECT id FROM user_devices
+                            WHERE user_id = %s AND is_active = TRUE AND device_id != 'PENDING'
+                            ORDER BY last_active DESC NULLS LAST, id DESC
+                            LIMIT 1
+                        )
+                    """, (current_code, v_name, user_id))
+                    conn.commit()
 
         if not emp_active or not user_active or not device_active:
             # Log the trigger event

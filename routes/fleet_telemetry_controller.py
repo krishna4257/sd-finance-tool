@@ -27,6 +27,7 @@ from flask import (
 from psycopg2.extras import execute_values
 
 from db import get_pg_connection
+from services.mobile_service import ensure_user_devices_table
 from services.geocoding_service import reverse_geocode, init_geocache_table, batch_reverse_geocode
 from services.telemetry_engine import (
     douglas_peucker, segment_trips_and_stops,
@@ -88,6 +89,20 @@ def register_fleet_telemetry_routes(app, csrf):
             except Exception as e:
                 logger.warning("Could not read vault info: %s", e)
 
+        # Ensure user_devices telemetry and version columns exist
+        conn_init = None
+        try:
+            conn_init = get_pg_connection()
+            cur_init = conn_init.cursor()
+            ensure_user_devices_table(cur_init)
+            conn_init.commit()
+            cur_init.close()
+        except Exception as e:
+            logger.warning("mobile_app_page ensure_user_devices_table: %s", e)
+        finally:
+            if conn_init:
+                conn_init.close()
+
         return render_template(
             "mobile_app.html",
             version_data=version_data,
@@ -106,6 +121,7 @@ def register_fleet_telemetry_routes(app, csrf):
         conn = get_pg_connection()
         cur = conn.cursor()
         try:
+            ensure_user_devices_table(cur)
             # 1. Fetch users and employee profiles
             cur.execute("""
                 SELECT 
@@ -147,7 +163,9 @@ def register_fleet_telemetry_routes(app, csrf):
                     latest_battery_pct,
                     is_charging,
                     gps_status,
-                    COALESCE(is_locked, FALSE) as is_locked
+                    COALESCE(is_locked, FALSE) as is_locked,
+                    app_version_name,
+                    app_version_code
                 FROM user_devices
                 WHERE user_id = ANY(%s) AND (is_active = TRUE OR is_locked = TRUE) AND device_id != 'PENDING'
                 ORDER BY user_id, device_id, last_active DESC NULLS LAST, id DESC;
@@ -169,7 +187,9 @@ def register_fleet_telemetry_routes(app, csrf):
                     "latest_battery_pct": row[10],
                     "is_charging": row[11] or False,
                     "gps_status": row[12] or "active",
-                    "is_locked": bool(row[13]) if len(row) > 13 else False
+                    "is_locked": bool(row[13]) if len(row) > 13 else False,
+                    "app_version_name": row[14] if len(row) > 14 else None,
+                    "app_version_code": row[15] if len(row) > 15 else None
                 })
 
             # Check PENDING binding slot for users who do NOT yet have an active physical device
@@ -317,7 +337,9 @@ def register_fleet_telemetry_routes(app, csrf):
                         "latest_accuracy": d.get("latest_accuracy"),
                         "latest_battery_pct": d.get("latest_battery_pct"),
                         "is_charging": d.get("is_charging", False) or False,
-                        "gps_status": d.get("gps_status", "active") or "active"
+                        "gps_status": d.get("gps_status", "active") or "active",
+                        "app_version_name": d.get("app_version_name"),
+                        "app_version_code": d.get("app_version_code"),
                     })
 
                 # Determine primary device for summary & backward compatibility
@@ -392,6 +414,8 @@ def register_fleet_telemetry_routes(app, csrf):
                     "latest_battery_pct": primary_dev.get("latest_battery_pct") if primary_dev else None,
                     "is_charging": primary_dev.get("is_charging", False) if primary_dev else False,
                     "gps_status": primary_dev.get("gps_status", "active") if primary_dev else "active",
+                    "app_version_name": primary_dev.get("app_version_name") if primary_dev else None,
+                    "app_version_code": primary_dev.get("app_version_code") if primary_dev else None,
                 })
 
             summary = {
@@ -642,7 +666,9 @@ def register_fleet_telemetry_routes(app, csrf):
                     ud.is_charging,
                     ud.gps_status,
                     ud.last_active,
-                    ud.device_id
+                    ud.device_id,
+                    ud.app_version_name,
+                    ud.app_version_code
                 FROM user_devices ud
                 JOIN users u ON u.id = ud.user_id
                 LEFT JOIN employee e ON e.eid = u.employee_id
@@ -662,7 +688,7 @@ def register_fleet_telemetry_routes(app, csrf):
 
             fleet = []
             for r in rows:
-                uid, uname, ename, model, lat, lng, spd, hdg, acc, bat, chg, gps, last_act, dev_id = r
+                uid, uname, ename, model, lat, lng, spd, hdg, acc, bat, chg, gps, last_act, dev_id, app_ver_name, app_ver_code = r[:16]
                 
                 seconds_ago = None
                 presence = "offline"
@@ -699,7 +725,9 @@ def register_fleet_telemetry_routes(app, csrf):
                     "gps_status": gps or "active",
                     "presence": presence,
                     "seconds_ago": seconds_ago,
-                    "last_active": formatted_time
+                    "last_active": formatted_time,
+                    "app_version_name": app_ver_name,
+                    "app_version_code": app_ver_code
                 })
 
             return jsonify({

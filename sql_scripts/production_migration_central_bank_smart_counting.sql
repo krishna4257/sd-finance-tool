@@ -417,7 +417,9 @@ ALTER TABLE user_devices
     ADD COLUMN IF NOT EXISTS latest_battery_pct SMALLINT,
     ADD COLUMN IF NOT EXISTS is_charging BOOLEAN DEFAULT FALSE,
     ADD COLUMN IF NOT EXISTS gps_status VARCHAR(20) DEFAULT 'active',
-    ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE;
+    ADD COLUMN IF NOT EXISTS is_locked BOOLEAN DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS app_version_code INTEGER,
+    ADD COLUMN IF NOT EXISTS app_version_name VARCHAR(30);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_user_devices_user_device 
     ON user_devices (user_id, device_id);

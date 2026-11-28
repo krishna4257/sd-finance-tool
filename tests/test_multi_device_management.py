@@ -24,6 +24,9 @@ mock_startup_conn.cursor.return_value = mock_startup_cur
 with patch('db.get_pg_connection', return_value=mock_startup_conn), \
      patch('psycopg2.connect', return_value=mock_startup_conn):
     from app import app
+    import sys
+    from routes import fleet_telemetry_controller
+    sys.modules['fleet_telemetry_controller'] = fleet_telemetry_controller
 
 class TestMultiDeviceManagement(unittest.TestCase):
 
