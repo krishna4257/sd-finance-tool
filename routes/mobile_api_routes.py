@@ -39,6 +39,7 @@ from services.mobile_service import (
     normalize_mobile_payment_payload,
     ensure_feed_tables_exist,
     ensure_user_devices_table,
+    ensure_customer_review_columns,
 )
 
 logger = logging.getLogger(__name__)
@@ -751,23 +752,55 @@ def mobile_customers():
     conn = get_resolved_pg_conn()
     cur = conn.cursor()
     try:
+        ensure_customer_review_columns(cur)
         cur.execute("SET TIME ZONE 'UTC'")
 
+        doc_flags_sql = """
+            COALESCE(c.needs_review, FALSE) AS needs_review,
+            (
+                EXISTS (
+                    SELECT 1 FROM customer_docs cd
+                    WHERE cd.vid = c.vid AND cd.ano = c.ano AND cd.aadhaar_front_pic IS NOT NULL
+                ) OR EXISTS (
+                    SELECT 1 FROM customer_docs_feed cdf
+                    WHERE cdf.vid = c.vid AND cdf.ano = c.ano AND cdf.status = 'pending' AND cdf.aadhaar_front_pic IS NOT NULL
+                )
+            ) AS has_aadhaar_front,
+            (
+                EXISTS (
+                    SELECT 1 FROM customer_docs cd
+                    WHERE cd.vid = c.vid AND cd.ano = c.ano AND cd.aadhaar_back_pic IS NOT NULL
+                ) OR EXISTS (
+                    SELECT 1 FROM customer_docs_feed cdf
+                    WHERE cdf.vid = c.vid AND cdf.ano = c.ano AND cdf.status = 'pending' AND cdf.aadhaar_back_pic IS NOT NULL
+                )
+            ) AS has_aadhaar_back,
+            (
+                EXISTS (
+                    SELECT 1 FROM customer_docs cd
+                    WHERE cd.vid = c.vid AND cd.ano = c.ano AND cd.house_photo IS NOT NULL
+                ) OR EXISTS (
+                    SELECT 1 FROM customer_docs_feed cdf
+                    WHERE cdf.vid = c.vid AND cdf.ano = c.ano AND cdf.status = 'pending' AND cdf.house_photo IS NOT NULL
+                )
+            ) AS has_house_photo
+        """
+
         if updated_after:
-            cur.execute("""
-                SELECT *
-                FROM customer
-                WHERE vid = %s
+            cur.execute(f"""
+                SELECT c.*, {doc_flags_sql}
+                FROM customer c
+                WHERE c.vid = %s
                   AND (
-                    created_at > %s
-                    OR COALESCE(updated_at, created_at) > %s
+                    c.created_at > %s
+                    OR COALESCE(c.updated_at, c.created_at) > %s
                   )
             """, (vid, updated_after, updated_after))
         else:
-            cur.execute("""
-                SELECT *
-                FROM customer
-                WHERE vid = %s
+            cur.execute(f"""
+                SELECT c.*, {doc_flags_sql}
+                FROM customer c
+                WHERE c.vid = %s
             """, (vid,))
 
         columns = [desc[0] for desc in cur.description] if cur.description else []
@@ -780,6 +813,355 @@ def mobile_customers():
             customers.append(dict(zip(columns, r)))
 
         return {"customers": customers}
+    finally:
+        cur.close()
+        conn.close()
+
+
+@csrf.exempt
+@limiter.limit("300 per minute")
+@mobile_bp.get("/api/mobile/customer_docs/<int:vid>/<int:ano>/<doc_type>")
+@mobile_auth_required(verify_village=False)
+def mobile_get_customer_doc(vid, ano, doc_type):
+    """On-demand binary download for Aadhaar front/back or house photo."""
+    allowed_cols = {
+        "aadhaar_front_pic": "aadhaar_front_pic",
+        "aadhaar_back_pic": "aadhaar_back_pic",
+        "house_photo": "house_photo",
+    }
+    col_name = allowed_cols.get((doc_type or "").strip())
+    if not col_name:
+        return jsonify({"error": "invalid doc_type"}), 400
+
+    if not check_user_village_access(
+        g.mobile_user["user_id"], g.mobile_user["eid"], g.mobile_user["level"], vid
+    ):
+        return jsonify({"error": f"Access denied: Village {vid} not assigned to this account"}), 403
+
+    conn = get_resolved_pg_conn()
+    cur = conn.cursor()
+    try:
+        # 1. Check approved customer_docs first
+        cur.execute(
+            f"""
+            SELECT {col_name}
+            FROM customer_docs
+            WHERE vid = %s AND ano = %s AND {col_name} IS NOT NULL
+            ORDER BY uploaded_at DESC NULLS LAST, doc_id DESC
+            LIMIT 1
+            """,
+            (vid, ano),
+        )
+        row = cur.fetchone()
+        img_bytes = bytes(row[0]) if row and row[0] else None
+
+        # 2. Fall back to pending customer_docs_feed if not yet approved
+        if not img_bytes:
+            cur.execute(
+                f"""
+                SELECT {col_name}
+                FROM customer_docs_feed
+                WHERE vid = %s AND ano = %s AND status = 'pending' AND {col_name} IS NOT NULL
+                ORDER BY created_at DESC NULLS LAST, docs_feed_id DESC
+                LIMIT 1
+                """,
+                (vid, ano),
+            )
+            feed_row = cur.fetchone()
+            img_bytes = bytes(feed_row[0]) if feed_row and feed_row[0] else None
+
+        if not img_bytes:
+            return jsonify({"error": "document not found"}), 404
+
+        mimetype = "image/png" if img_bytes.startswith(b"\x89PNG") else "image/jpeg"
+        return Response(
+            img_bytes,
+            mimetype=mimetype,
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+    except Exception as e:
+        logger.exception("Error fetching customer doc vid=%s ano=%s doc_type=%s: %s", vid, ano, col_name, e)
+        return jsonify({"error": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@csrf.exempt
+@limiter.limit("200 per minute")
+@mobile_bp.post("/api/mobile/customer/update_notes")
+@mobile_auth_required(verify_village=False)
+def mobile_update_customer_notes():
+    """Update editable customer notes from mobile app."""
+    data = request.get_json(silent=True) or {}
+    vid = normalize_account_number(data.get("vid"))
+    ano = normalize_account_number(data.get("ano"))
+    raw_notes = data.get("notes")
+    notes_val = (str(raw_notes).strip() if raw_notes is not None else "") or None
+
+    if not vid or not ano:
+        return jsonify({"error": "vid and ano are required"}), 400
+
+    if not check_user_village_access(
+        g.mobile_user["user_id"], g.mobile_user["eid"], g.mobile_user["level"], vid
+    ):
+        return jsonify({"error": f"Access denied: Village {vid} not assigned to this account"}), 403
+
+    conn = get_resolved_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE customer
+            SET notes = %s,
+                updated_at = NOW()
+            WHERE vid = %s AND ano = %s
+            RETURNING cid
+            """,
+            (notes_val, vid, ano),
+        )
+        updated_row = cur.fetchone()
+
+        if not updated_row:
+            # Also allow updating pending customer_feed item
+            cur.execute(
+                """
+                SELECT feed_id, payload
+                FROM customer_feed
+                WHERE vid = %s
+                  AND status = 'pending'
+                  AND COALESCE((payload->'payload'->>'ano')::bigint, (payload->>'ano')::bigint) = %s
+                ORDER BY feed_id DESC
+                LIMIT 1
+                """,
+                (vid, ano),
+            )
+            feed_row = cur.fetchone()
+            if not feed_row:
+                conn.rollback()
+                return jsonify({"error": "customer not found"}), 404
+
+            feed_id, raw_pl = feed_row
+            pl = json.loads(raw_pl) if isinstance(raw_pl, str) else dict(raw_pl or {})
+            if isinstance(pl.get("payload"), dict):
+                pl["payload"]["notes"] = notes_val or ""
+            else:
+                pl["notes"] = notes_val or ""
+            cur.execute(
+                "UPDATE customer_feed SET payload = %s WHERE feed_id = %s",
+                (json.dumps(pl, default=str), feed_id),
+            )
+
+        conn.commit()
+        audit_log(
+            action="mobile_customer_notes_updated",
+            entity_type="customer",
+            entity_id=updated_row[0] if updated_row else ano,
+            details={"vid": vid, "ano": ano, "eid": g.mobile_user["eid"], "notes": notes_val or ""},
+        )
+        return jsonify({"success": True, "vid": vid, "ano": ano, "notes": notes_val or ""}), 200
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Error updating customer notes vid=%s ano=%s: %s", vid, ano, e)
+        return jsonify({"error": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@csrf.exempt
+@limiter.limit("200 per minute")
+@mobile_bp.post("/api/mobile/customer/update_location")
+@mobile_auth_required(verify_village=False)
+def mobile_update_customer_location():
+    """Capture/update missing GPS coordinates for an existing customer from mobile posting."""
+    data = request.get_json(silent=True) or {}
+    vid = normalize_account_number(data.get("vid"))
+    ano = normalize_account_number(data.get("ano"))
+
+    if not vid or not ano:
+        return jsonify({"error": "vid and ano are required"}), 400
+
+    if not check_user_village_access(
+        g.mobile_user["user_id"], g.mobile_user["eid"], g.mobile_user["level"], vid
+    ):
+        return jsonify({"error": f"Access denied: Village {vid} not assigned to this account"}), 403
+
+    try:
+        lat = float(data.get("latitude"))
+        lng = float(data.get("longitude"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "valid latitude and longitude are required"}), 400
+
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0) or (abs(lat) < 0.0001 and abs(lng) < 0.0001):
+        return jsonify({"error": "invalid GPS coordinates"}), 400
+
+    conn = get_resolved_pg_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE customer
+            SET latitude = %s,
+                longitude = %s,
+                updated_at = NOW()
+            WHERE vid = %s AND ano = %s
+            RETURNING cid
+            """,
+            (lat, lng, vid, ano),
+        )
+        updated_row = cur.fetchone()
+
+        if not updated_row:
+            cur.execute(
+                """
+                SELECT feed_id, payload
+                FROM customer_feed
+                WHERE vid = %s
+                  AND status = 'pending'
+                  AND COALESCE((payload->'payload'->>'ano')::bigint, (payload->>'ano')::bigint) = %s
+                ORDER BY feed_id DESC
+                LIMIT 1
+                """,
+                (vid, ano),
+            )
+            feed_row = cur.fetchone()
+            if not feed_row:
+                conn.rollback()
+                return jsonify({"error": "customer not found"}), 404
+
+            feed_id, raw_pl = feed_row
+            pl = json.loads(raw_pl) if isinstance(raw_pl, str) else dict(raw_pl or {})
+            if isinstance(pl.get("payload"), dict):
+                pl["payload"]["latitude"] = lat
+                pl["payload"]["longitude"] = lng
+            else:
+                pl["latitude"] = lat
+                pl["longitude"] = lng
+            cur.execute(
+                "UPDATE customer_feed SET payload = %s, latitude = %s, longitude = %s WHERE feed_id = %s",
+                (json.dumps(pl, default=str), lat, lng, feed_id),
+            )
+
+        conn.commit()
+        audit_log(
+            action="mobile_customer_location_updated",
+            entity_type="customer",
+            entity_id=updated_row[0] if updated_row else ano,
+            details={"vid": vid, "ano": ano, "eid": g.mobile_user["eid"], "latitude": lat, "longitude": lng},
+        )
+        return jsonify({"success": True, "vid": vid, "ano": ano, "latitude": lat, "longitude": lng}), 200
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Error updating customer location vid=%s ano=%s: %s", vid, ano, e)
+        return jsonify({"error": str(e)}), 500
+    finally:
+        cur.close()
+        conn.close()
+
+
+@csrf.exempt
+@limiter.limit("200 per minute")
+@mobile_bp.post("/api/mobile/customer/toggle_review")
+@mobile_auth_required(verify_village=False)
+def mobile_toggle_customer_review():
+    """Mark or unmark a customer for review from mobile app."""
+    data = request.get_json(silent=True) or {}
+    vid = normalize_account_number(data.get("vid"))
+    ano = normalize_account_number(data.get("ano"))
+    raw_flag = data.get("needs_review")
+
+    if not vid or not ano:
+        return jsonify({"error": "vid and ano are required"}), 400
+    if raw_flag is None:
+        return jsonify({"error": "needs_review boolean is required"}), 400
+
+    if isinstance(raw_flag, bool):
+        needs_review = raw_flag
+    elif isinstance(raw_flag, (int, float)):
+        needs_review = raw_flag != 0
+    else:
+        needs_review = str(raw_flag).strip().lower() in ("true", "1", "yes")
+
+    if not check_user_village_access(
+        g.mobile_user["user_id"], g.mobile_user["eid"], g.mobile_user["level"], vid
+    ):
+        return jsonify({"error": f"Access denied: Village {vid} not assigned to this account"}), 403
+
+    conn = get_resolved_pg_conn()
+    cur = conn.cursor()
+    try:
+        ensure_customer_review_columns(cur)
+        eid = g.mobile_user["eid"]
+        if needs_review:
+            cur.execute(
+                """
+                UPDATE customer
+                SET needs_review = TRUE,
+                    review_marked_at = NOW(),
+                    review_marked_by = %s,
+                    updated_at = NOW()
+                WHERE vid = %s AND ano = %s
+                RETURNING cid
+                """,
+                (eid, vid, ano),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE customer
+                SET needs_review = FALSE,
+                    review_marked_at = NULL,
+                    review_marked_by = NULL,
+                    updated_at = NOW()
+                WHERE vid = %s AND ano = %s
+                RETURNING cid
+                """,
+                (vid, ano),
+            )
+        updated_row = cur.fetchone()
+
+        if not updated_row:
+            cur.execute(
+                """
+                SELECT feed_id, payload
+                FROM customer_feed
+                WHERE vid = %s
+                  AND status = 'pending'
+                  AND COALESCE((payload->'payload'->>'ano')::bigint, (payload->>'ano')::bigint) = %s
+                ORDER BY feed_id DESC
+                LIMIT 1
+                """,
+                (vid, ano),
+            )
+            feed_row = cur.fetchone()
+            if not feed_row:
+                conn.rollback()
+                return jsonify({"error": "customer not found"}), 404
+
+            feed_id, raw_pl = feed_row
+            pl = json.loads(raw_pl) if isinstance(raw_pl, str) else dict(raw_pl or {})
+            if isinstance(pl.get("payload"), dict):
+                pl["payload"]["needs_review"] = needs_review
+            else:
+                pl["needs_review"] = needs_review
+            cur.execute(
+                "UPDATE customer_feed SET payload = %s WHERE feed_id = %s",
+                (json.dumps(pl, default=str), feed_id),
+            )
+
+        conn.commit()
+        audit_log(
+            action="mobile_customer_review_toggled",
+            entity_type="customer",
+            entity_id=updated_row[0] if updated_row else ano,
+            details={"vid": vid, "ano": ano, "eid": eid, "needs_review": needs_review},
+        )
+        return jsonify({"success": True, "vid": vid, "ano": ano, "needs_review": needs_review}), 200
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Error toggling customer review vid=%s ano=%s: %s", vid, ano, e)
+        return jsonify({"error": str(e)}), 500
     finally:
         cur.close()
         conn.close()
@@ -1740,6 +2122,9 @@ def customer_docs_update():
             aadhaar_back_bytes,
             house_bytes
         ))
+
+        if customer_row:
+            cur.execute("UPDATE customer SET updated_at = NOW() WHERE cid = %s", (customer_row[0],))
 
         conn.commit()
 

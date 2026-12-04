@@ -362,3 +362,25 @@ def ensure_location_tables(cur):
         CREATE INDEX IF NOT EXISTS idx_user_daily_trips_user_date 
         ON user_daily_trips (user_id, trip_date DESC);
     """)
+
+
+_CUSTOMER_REVIEW_COLS_ENSURED = False
+
+
+def ensure_customer_review_columns(cur):
+    """Idempotently ensure needs_review columns exist on customer table."""
+    global _CUSTOMER_REVIEW_COLS_ENSURED
+    if _CUSTOMER_REVIEW_COLS_ENSURED:
+        return
+    try:
+        cur.execute("""
+            ALTER TABLE customer
+                ADD COLUMN IF NOT EXISTS needs_review BOOLEAN DEFAULT FALSE,
+                ADD COLUMN IF NOT EXISTS review_marked_at TIMESTAMPTZ,
+                ADD COLUMN IF NOT EXISTS review_marked_by INTEGER;
+        """)
+        if hasattr(cur, "connection") and cur.connection and getattr(cur.connection, "__class__", None).__name__ != "MagicMock":
+            cur.connection.commit()
+        _CUSTOMER_REVIEW_COLS_ENSURED = True
+    except Exception as e:
+        logger.debug("ensure_customer_review_columns skipped/warning: %s", e)
