@@ -1,13 +1,13 @@
 {
-  "latest_version": "1.2.4",
-  "latest_version_code": 27,
+  "latest_version": "1.2.5",
+  "latest_version_code": 28,
   "min_supported_version_code": 1,
   "force_update": false,
   "target_scope": "all",
   "target_employee_ids": [],
-  "sha256": "226545fdca208f175bd33771a9386cc0b49bc1db14c4c266c7d50fc03eb01cdd",
-  "url": "https://sivadurga.in/api/mobile/app/download/1.2.4",
-  "release_notes": "Restored payment update flow, customer search financial summary, network-safe submission modal with pre-flight check, instant local duplicate validations, quick post from missing deck, and integrated Google Play Store in-app updates with Update Later option.",
-  "released_at": "2026-11-28T21:03:00+05:30",
+  "sha256": "2795de3fced1441dfb22f19f300310296b9d0f7f4fbce855196ff485aa8cb2ed",
+  "url": "https://sivadurga.in/api/mobile/app/download/1.2.5",
+  "release_notes": "Added Group Posting with live totals, Customer Review Flag (purple filter & activity alerts), Zero-Balance Account Closure flow, On-Demand Aadhaar/House Photo viewer, Editable Customer Notes, Missing GPS/House capture during posting, and fixed auto-fill & UI layout issues.",
+  "released_at": "2026-12-04T18:30:00+05:30",
   "published_by": "jayakrishna"
 }
