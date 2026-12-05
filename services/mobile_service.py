@@ -8,6 +8,7 @@ from db import get_pg_connection
 logger = logging.getLogger(__name__)
 
 VERSION_CODE_TO_NAME = {
+    29: "1.2.6",
     28: "1.2.5",
     27: "1.2.4",
     26: "1.2.3",

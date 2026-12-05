@@ -2197,141 +2197,225 @@ def payment_feed_batch():
             return jsonify({"error": f"Access denied: Village {vid} not assigned to this account"}), 403
 
         normalized_payments = []
-        for p in payments:
+        rejected = []
+        first_err_status = 400
+        first_err_msg = None
+
+        for raw_p in payments:
+            if not isinstance(raw_p, dict):
+                rejected.append({"local_uuid": None, "ano": None, "error": "Invalid payment entry"})
+                continue
+
+            p = dict(raw_p)
+            local_uuid_raw = p.get("local_uuid")
+
+            # Backfill missing/zero eid or vid from authenticated context
+            try:
+                raw_eid_val = p.get("eid")
+                if raw_eid_val is None or str(raw_eid_val).strip() in ("", "0"):
+                    p["eid"] = g.mobile_user["eid"]
+            except Exception:
+                p["eid"] = g.mobile_user["eid"]
+
+            if (p.get("vid") is None or str(p.get("vid")).strip() in ("", "0")) and vid is not None:
+                p["vid"] = vid
+
             try:
                 normalized = normalize_mobile_payment_payload(p)
-                if p.get("local_uuid"):
-                    normalized["local_uuid"] = p.get("local_uuid")
+                if local_uuid_raw:
+                    normalized["local_uuid"] = str(local_uuid_raw)
 
                 p_vid = normalized.get("vid")
                 if p_vid and vid and str(p_vid) != str(vid):
-                    return jsonify({"error": "batch contains payment for different village"}), 400
+                    rejected.append({
+                        "local_uuid": normalized.get("local_uuid"),
+                        "ano": normalized.get("ano"),
+                        "error": "batch contains payment for different village",
+                    })
+                    if first_err_msg is None:
+                        first_err_status = 400
+                        first_err_msg = "batch contains payment for different village"
+                    continue
 
                 p_eid = normalized.get("eid")
                 if p_eid and int(p_eid) != g.mobile_user["eid"]:
-                    return jsonify({"error": "batch contains payment for different employee"}), 403
+                    rejected.append({
+                        "local_uuid": normalized.get("local_uuid"),
+                        "ano": normalized.get("ano"),
+                        "error": "batch contains payment for different employee",
+                    })
+                    if first_err_msg is None:
+                        first_err_status = 403
+                        first_err_msg = "batch contains payment for different employee"
+                    continue
 
                 normalized_payments.append(normalized)
             except ValueError as exc:
-                return jsonify({"error": str(exc)}), 400
+                rejected.append({
+                    "local_uuid": str(local_uuid_raw) if local_uuid_raw else None,
+                    "ano": p.get("ano"),
+                    "error": str(exc),
+                })
+                if first_err_msg is None:
+                    first_err_status = 400
+                    first_err_msg = str(exc)
+
+        if not normalized_payments:
+            return jsonify({
+                "error": first_err_msg or "no valid payments provided",
+                "rejected": rejected,
+            }), first_err_status
 
         conn = get_resolved_pg_conn()
         cur = conn.cursor()
 
-        total_records = len(normalized_payments)
+        accepted_uuids = []
 
-        # insert each payment as JSON payload
-        for p in normalized_payments:
+        # Process each payment inside an isolated SAVEPOINT so one bad row
+        # never aborts valid payments in the same batch.
+        for idx, p in enumerate(normalized_payments):
             p_ano = p.get("ano")
             p_vid = p.get("vid")
             p_date = p.get("payment_date")
             local_uuid = p.get("local_uuid")
-            payload = json.dumps(p, default=str)
+            sp_name = f"sp_pay_{idx}"
+            try:
+                cur.execute(f"SAVEPOINT {sp_name}")
+                payload = json.dumps(p, default=str)
 
-            # Prevent duplicate payment for the same ANO, VID, and payment_date; properly handle updates
-            p_amt = float(p.get("amt") or 0)
-            is_updated = bool(p.get("is_updated"))
-            p_eid_val = p.get("eid") or eid
+                p_amt = float(p.get("amt") or 0)
+                is_updated = bool(p.get("is_updated"))
+                p_eid_val = p.get("eid") or eid
 
-            if p_ano is not None and p_vid is not None and p_date:
-                # 1. Check if already in accepted payment table
-                cur.execute("""
-                    SELECT amt FROM payment 
-                    WHERE vid = %s AND ano = %s AND payment_date = %s
-                    LIMIT 1
-                """, (p_vid, p_ano, p_date))
-                accepted_row = cur.fetchone()
-                if accepted_row:
-                    accepted_amt = float(accepted_row[0] or 0)
-                    if not is_updated or abs(p_amt - accepted_amt) < 0.001:
-                        logger.warning("Skipping duplicate payment feed item (already accepted in payment table): ano=%s, vid=%s, date=%s", p_ano, p_vid, p_date)
+                if p_ano is not None and p_vid is not None and p_date:
+                    # 1. Check if already in accepted payment table
+                    cur.execute("""
+                        SELECT amt FROM payment
+                        WHERE vid = %s AND ano = %s AND payment_date = %s
+                        LIMIT 1
+                    """, (p_vid, p_ano, p_date))
+                    accepted_row = cur.fetchone()
+                    if accepted_row:
+                        accepted_amt = float(accepted_row[0] or 0)
+                        if not is_updated or abs(p_amt - accepted_amt) < 0.001:
+                            logger.warning("Skipping duplicate payment feed item (already accepted in payment table): ano=%s, vid=%s, date=%s", p_ano, p_vid, p_date)
+                            if local_uuid:
+                                accepted_uuids.append(local_uuid)
+                            cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            continue
+
+                    # 2. Check if already pending in payment_feed_items
+                    cur.execute("""
+                        SELECT feed_payment_id, payload->>'amt', local_uuid FROM payment_feed_items
+                        WHERE (CASE WHEN (payload->>'vid') ~ '^[0-9]+$' THEN (payload->>'vid')::bigint END) = %s
+                          AND (CASE WHEN (payload->>'ano') ~ '^[0-9]+$' THEN (payload->>'ano')::bigint END) = %s
+                          AND (COALESCE(payload->>'payment_date', payload->>'pdate')) = %s
+                          AND status = 'pending'
+                        LIMIT 1
+                    """, (p_vid, p_ano, str(p_date)))
+                    pending_existing = cur.fetchone()
+                    if pending_existing:
+                        feed_pid = pending_existing[0]
+                        pending_amt = float(pending_existing[1] or 0)
+                        target_uuid = local_uuid or pending_existing[2]
+
+                        # If exact duplicate and not an explicit update, mark accepted on mobile
+                        if not is_updated and abs(p_amt - pending_amt) < 0.001:
+                            logger.warning("Skipping duplicate pending payment feed item: ano=%s, vid=%s, date=%s", p_ano, p_vid, p_date)
+                            if local_uuid:
+                                accepted_uuids.append(local_uuid)
+                            cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+                            continue
+
+                        # Otherwise, update pending feed item with new amount & update timestamp
+                        p["is_updated"] = True
+                        if not p.get("updated_at"):
+                            p["updated_at"] = datetime.now(timezone.utc).isoformat()
+                        updated_payload = json.dumps(p, default=str)
+
+                        cur.execute("""
+                            UPDATE payment_feed_items
+                            SET payload = %s,
+                                local_uuid = COALESCE(%s, local_uuid)
+                            WHERE feed_payment_id = %s
+                        """, (updated_payload, local_uuid, feed_pid))
+
+                        if target_uuid:
+                            cur.execute("SELECT edit_id FROM payment_feed_edits WHERE local_uuid = %s LIMIT 1", (target_uuid,))
+                            ex_edit = cur.fetchone()
+                            if ex_edit:
+                                cur.execute("""
+                                    UPDATE payment_feed_edits
+                                    SET edited_payload = %s, edit_status = 'pending', created_at = NOW()
+                                    WHERE edit_id = %s
+                                """, (updated_payload, ex_edit[0]))
+                            else:
+                                cur.execute("""
+                                    INSERT INTO payment_feed_edits (local_uuid, edited_payload, eid, vid, edit_status, created_at)
+                                    VALUES (%s, %s, %s, %s, 'pending', NOW())
+                                """, (target_uuid, updated_payload, p_eid_val, p_vid))
+                        if local_uuid:
+                            accepted_uuids.append(local_uuid)
+                        cur.execute(f"RELEASE SAVEPOINT {sp_name}")
                         continue
 
-                # 2. Check if already pending in payment_feed_items
-                cur.execute("""
-                    SELECT feed_payment_id, payload->>'amt', local_uuid FROM payment_feed_items
-                    WHERE (payload->>'vid')::int = %s 
-                      AND (payload->>'ano')::int = %s 
-                      AND (COALESCE(payload->>'payment_date', payload->>'pdate')) = %s
-                      AND status = 'pending'
-                    LIMIT 1
-                """, (p_vid, p_ano, str(p_date)))
-                pending_existing = cur.fetchone()
-                if pending_existing:
-                    feed_pid = pending_existing[0]
-                    pending_amt = float(pending_existing[1] or 0)
-                    target_uuid = local_uuid or pending_existing[2]
-
-                    # If exact duplicate and not an explicit update, skip
-                    if not is_updated and abs(p_amt - pending_amt) < 0.001:
-                        logger.warning("Skipping duplicate pending payment feed item: ano=%s, vid=%s, date=%s", p_ano, p_vid, p_date)
-                        continue
-
-                    # Otherwise, update pending feed item with new amount & update timestamp
+                # 3. Insert new pending feed payment
+                if is_updated:
                     p["is_updated"] = True
                     if not p.get("updated_at"):
                         p["updated_at"] = datetime.now(timezone.utc).isoformat()
-                    updated_payload = json.dumps(p, default=str)
+                    payload = json.dumps(p, default=str)
 
-                    cur.execute("""
-                        UPDATE payment_feed_items
-                        SET payload = %s,
-                            local_uuid = COALESCE(%s, local_uuid)
-                        WHERE feed_payment_id = %s
-                    """, (updated_payload, local_uuid, feed_pid))
-
-                    if target_uuid:
-                        cur.execute("SELECT edit_id FROM payment_feed_edits WHERE local_uuid = %s LIMIT 1", (target_uuid,))
-                        ex_edit = cur.fetchone()
-                        if ex_edit:
-                            cur.execute("""
-                                UPDATE payment_feed_edits
-                                SET edited_payload = %s, edit_status = 'pending', created_at = NOW()
-                                WHERE edit_id = %s
-                            """, (updated_payload, ex_edit[0]))
-                        else:
-                            cur.execute("""
-                                INSERT INTO payment_feed_edits (local_uuid, edited_payload, eid, vid, edit_status, created_at)
-                                VALUES (%s, %s, %s, %s, 'pending', NOW())
-                            """, (target_uuid, updated_payload, p_eid_val, p_vid))
-                    continue
-
-            # 3. Insert new pending feed payment
-            if is_updated:
-                p["is_updated"] = True
-                if not p.get("updated_at"):
-                    p["updated_at"] = datetime.now(timezone.utc).isoformat()
-                payload = json.dumps(p, default=str)
-
-            cur.execute("""
-                INSERT INTO payment_feed_items (
+                cur.execute("""
+                    INSERT INTO payment_feed_items (
+                        local_uuid,
+                        payload,
+                        status,
+                        created_at
+                    )
+                    VALUES (%s,%s,'pending',NOW())
+                    ON CONFLICT (local_uuid) DO NOTHING
+                """, (
                     local_uuid,
-                    payload,
-                    status,
-                    created_at
+                    payload
+                ))
+
+                if is_updated and local_uuid:
+                    cur.execute("SELECT edit_id FROM payment_feed_edits WHERE local_uuid = %s LIMIT 1", (local_uuid,))
+                    ex_edit = cur.fetchone()
+                    if ex_edit:
+                        cur.execute("""
+                            UPDATE payment_feed_edits
+                            SET edited_payload = %s, edit_status = 'pending', created_at = NOW()
+                            WHERE edit_id = %s
+                        """, (payload, ex_edit[0]))
+                    else:
+                        cur.execute("""
+                            INSERT INTO payment_feed_edits (local_uuid, edited_payload, eid, vid, edit_status, created_at)
+                            VALUES (%s, %s, %s, %s, 'pending', NOW())
+                        """, (local_uuid, payload, p_eid_val, p_vid))
+
+                if local_uuid:
+                    accepted_uuids.append(local_uuid)
+                cur.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except Exception as item_exc:
+                try:
+                    cur.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                except Exception:
+                    pass
+                logger.warning(
+                    "Payment batch item failed cleanly (local_uuid=%s, ano=%s): %s",
+                    local_uuid,
+                    p_ano,
+                    item_exc,
                 )
-                VALUES (%s,%s,'pending',NOW())
-                ON CONFLICT (local_uuid) DO NOTHING
-            """, (
-                local_uuid,
-                payload
-            ))
+                rejected.append({
+                    "local_uuid": local_uuid,
+                    "ano": p_ano,
+                    "error": str(item_exc),
+                })
 
-            if is_updated and local_uuid:
-                cur.execute("SELECT edit_id FROM payment_feed_edits WHERE local_uuid = %s LIMIT 1", (local_uuid,))
-                ex_edit = cur.fetchone()
-                if ex_edit:
-                    cur.execute("""
-                        UPDATE payment_feed_edits
-                        SET edited_payload = %s, edit_status = 'pending', created_at = NOW()
-                        WHERE edit_id = %s
-                    """, (payload, ex_edit[0]))
-                else:
-                    cur.execute("""
-                        INSERT INTO payment_feed_edits (local_uuid, edited_payload, eid, vid, edit_status, created_at)
-                        VALUES (%s, %s, %s, %s, 'pending', NOW())
-                    """, (local_uuid, payload, p_eid_val, p_vid))
-
+        total_records = len(accepted_uuids)
         conn.commit()
         audit_log(
             action="mobile_payment_upload",
@@ -2341,13 +2425,16 @@ def payment_feed_batch():
                 "eid": eid,
                 "vid": vid,
                 "device_id": device_id,
-                "payments_received": total_records
+                "payments_received": total_records,
+                "payments_rejected": len(rejected),
             }
         )
 
         return jsonify({
             "status": "ok",
-            "payments_received": total_records
+            "payments_received": total_records,
+            "accepted_uuids": accepted_uuids,
+            "rejected": rejected,
         })
 
     except Exception as e:

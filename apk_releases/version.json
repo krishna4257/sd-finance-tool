@@ -1,13 +1,13 @@
 {
-  "latest_version": "1.2.5",
-  "latest_version_code": 28,
+  "latest_version": "1.2.6",
+  "latest_version_code": 29,
   "min_supported_version_code": 1,
   "force_update": false,
   "target_scope": "all",
   "target_employee_ids": [],
-  "sha256": "2795de3fced1441dfb22f19f300310296b9d0f7f4fbce855196ff485aa8cb2ed",
-  "url": "https://sivadurga.in/api/mobile/app/download/1.2.5",
-  "release_notes": "Added Group Posting with live totals, Customer Review Flag (purple filter & activity alerts), Zero-Balance Account Closure flow, On-Demand Aadhaar/House Photo viewer, Editable Customer Notes, Missing GPS/House capture during posting, and fixed auto-fill & UI layout issues.",
-  "released_at": "2026-12-04T18:30:00+05:30",
+  "sha256": "1aa284a9dd082478f3c64f1e239990b5aeb4f0cae43000a06509f749c5d48b42",
+  "url": "https://sivadurga.in/api/mobile/app/download/1.2.6",
+  "release_notes": "Fixed partial data upload issue where some offline records remained on mobile during batch sync: isolated server batch commits per payment, added 25-item chunked uploads with extended timeouts, orphaned queue self-healing, accurate remaining count alerts, and zero local data loss on update.",
+  "released_at": "2026-12-05T10:45:00+05:30",
   "published_by": "jayakrishna"
 }
