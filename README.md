@@ -95,7 +95,8 @@ DB_POOL_MAX=12
 
 # Application Secrets
 SECRET_KEY=your_random_hex_secret_key_minimum_64_chars
-MOBILE_QUEUE_HMAC_SECRET=your_production_hmac_secret_key
+# Must match QueueIntegrityService secret used by deployed mobile app builds
+MOBILE_QUEUE_HMAC_SECRET=dev-mobile-queue-secret
 
 # Security Flags (Set to 0 or omit in production)
 DISABLE_SECURE_COOKIE=0

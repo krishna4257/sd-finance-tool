@@ -153,6 +153,7 @@ from security.mobile_auth import (
     mobile_auth_required,
     get_mobile_queue_hmac_secret,
     compute_canonical_envelope_hmac,
+    verify_signed_payload_signature,
     verify_queue_integrity,
     register_mobile_request_integrity,
     parse_mobile_timestamp,

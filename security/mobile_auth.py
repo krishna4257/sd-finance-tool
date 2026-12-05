@@ -1,4 +1,5 @@
 import os
+import math
 import json
 import hmac
 import hashlib
@@ -251,8 +252,80 @@ def mobile_auth_required(allowed_levels=None, verify_village=False):
     return decorator
 
 
+def _format_dart_float(value):
+    """Format a Python float using Dart jsonEncode / ECMAScript Number rules."""
+    if math.isnan(value) or math.isinf(value):
+        return json.dumps(value)
+    if value == 0.0:
+        return "-0.0" if math.copysign(1.0, value) < 0 else "0.0"
+
+    py_str = repr(value)
+    abs_val = abs(value)
+    # Dart prints fixed decimal notation for [1e-6, 1e21) and appends '.0' for whole doubles.
+    if 1e-6 <= abs_val < 1e21:
+        if "e" not in py_str and "E" not in py_str:
+            return py_str
+        sign = "-" if value < 0 else ""
+        coeff_str, exp_str = py_str.lstrip("-").lower().split("e")
+        exp = int(exp_str)
+        digits = coeff_str.replace(".", "")
+        dot_pos = coeff_str.find(".")
+        frac_len = 0 if dot_pos == -1 else len(coeff_str) - dot_pos - 1
+        shift = exp - frac_len
+        if shift >= 0:
+            return f"{sign}{digits}{'0' * shift}.0"
+        pos = len(digits) + shift
+        if pos <= 0:
+            return f"{sign}0.{'0' * (-pos)}{digits}"
+        return f"{sign}{digits[:pos]}.{digits[pos:]}"
+
+    # Outside [1e-6, 1e21), Dart removes leading zeros in negative exponents (e.g. 1e-7 vs 1e-07).
+    if "e" in py_str or "E" in py_str:
+        mantissa, exp_part = py_str.lower().split("e")
+        exp_int = int(exp_part)
+        exp_fmt = f"+{exp_int}" if exp_int >= 0 else str(exp_int)
+        return f"{mantissa}e{exp_fmt}"
+    return py_str
+
+
+def _canonical_json_dart(value):
+    """Serialize value matching Dart QueueIntegrityService._canonicalJson byte-for-byte."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _format_dart_float(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical_json_dart(item) for item in value) + "]"
+    if isinstance(value, dict):
+        items = sorted(value.items(), key=lambda kv: str(kv[0]))
+        return "{" + ",".join(
+            f"{json.dumps(str(k), ensure_ascii=False)}:{_canonical_json_dart(v)}"
+            for k, v in items
+        ) + "}"
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _canonical_json(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _canonical_json_variants(value):
+    """Return distinct canonical JSON serializations produced by mobile (Dart) and Python clients."""
+    variants = []
+    for candidate in (
+        _canonical_json_dart(value),
+        _canonical_json(value),
+        json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True),
+    ):
+        if candidate not in variants:
+            variants.append(candidate)
+    return variants
 
 
 def parse_mobile_timestamp(ts):
@@ -287,7 +360,7 @@ def get_mobile_queue_hmac_secret():
                 "CRITICAL SECURITY CONFIGURATION ERROR: "
                 "MOBILE_QUEUE_HMAC_SECRET must be defined in production environment!"
             )
-        secret = os.environ.get("SECRET_KEY") or "dev-mobile-queue-secret"
+        secret = "dev-mobile-queue-secret"
         logger.warning("Using fallback development HMAC secret. Please configure MOBILE_QUEUE_HMAC_SECRET.")
     return secret
 
@@ -298,6 +371,24 @@ def compute_canonical_envelope_hmac(signed_payload, secret):
         _canonical_json(signed_payload).encode("utf-8"),
         hashlib.sha256
     ).hexdigest()
+
+
+def verify_signed_payload_signature(signed_payload, provided_signature, signing_secret=None):
+    """Verify HMAC-SHA256 signature against Dart and Python canonical JSON forms."""
+    secret = signing_secret or get_mobile_queue_hmac_secret()
+    provided = str(provided_signature or "")
+    if not provided:
+        return False
+    secret_bytes = secret.encode("utf-8")
+    for canonical in _canonical_json_variants(signed_payload):
+        expected = hmac.new(
+            secret_bytes,
+            canonical.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        if hmac.compare_digest(provided, expected):
+            return True
+    return False
 
 
 def verify_queue_integrity(data, token_data):
@@ -355,10 +446,12 @@ def verify_queue_integrity(data, token_data):
         "payload": data.get("payload"),
     }
 
-    expected_signature = compute_canonical_envelope_hmac(signed_payload, signing_secret)
-
     provided_signature = str(data.get("signature") or "")
-    if not hmac.compare_digest(provided_signature, expected_signature):
+    if not verify_signed_payload_signature(
+        signed_payload,
+        provided_signature,
+        signing_secret=signing_secret,
+    ):
         return False, "invalid signature"
 
     return True, None

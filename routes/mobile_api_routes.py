@@ -29,6 +29,7 @@ from security.mobile_auth import (
     parse_mobile_timestamp,
     generate_mobile_token,
     get_mobile_queue_hmac_secret,
+    verify_signed_payload_signature,
     _canonical_json,
 )
 from services.mobile_service import (
@@ -1388,14 +1389,12 @@ def customer_feed():
             "payload": data.get("payload"),
         }
 
-        expected_signature = hmac.new(
-            signing_secret.encode("utf-8"),
-            _canonical_json(signed_payload).encode("utf-8"),
-            hashlib.sha256
-        ).hexdigest()
-
         provided_signature = str(data.get("signature") or "")
-        if not hmac.compare_digest(provided_signature, expected_signature):
+        if not verify_signed_payload_signature(
+            signed_payload,
+            provided_signature,
+            signing_secret=signing_secret,
+        ):
             audit_log(
                 action="mobile_customer_upload_rejected",
                 entity_type="customer_feed",
@@ -1732,14 +1731,12 @@ def close_account_feed():
             "payload": data.get("payload"),
         }
 
-        expected_signature = hmac.new(
-            signing_secret.encode("utf-8"),
-            _canonical_json(signed_payload).encode("utf-8"),
-            hashlib.sha256
-        ).hexdigest()
-
         provided_signature = str(data.get("signature") or "")
-        if not hmac.compare_digest(provided_signature, expected_signature):
+        if not verify_signed_payload_signature(
+            signed_payload,
+            provided_signature,
+            signing_secret=signing_secret,
+        ):
             return jsonify({"error": "invalid signature"}), 400
 
         conn = get_resolved_pg_conn()
